@@ -1,45 +1,69 @@
 # kamaCache
 
-基于 Go 的分布式内存缓存库。kamaCache 使用 Etcd 做服务发现、gRPC 做节点间通信，并通过一致性哈希将缓存键路由到负责节点；业务代码只需要操作 `Group`，不需要直接处理节点选择和远程调用。
+> A Go distributed in-memory cache library using Etcd for service discovery, gRPC for node communication and consistent hashing for key routing.
 
-> 当前版本：`v0.2.0`
-> 注意：`NewNode` 当前必须连接 Etcd，项目不是完全脱离外部依赖的本地缓存库。
+kamaCache routes cache keys to the responsible node via consistent hashing. Application code only interacts with `Group` and does not need to handle node selection or remote calls.
 
-## 特性
+> [!NOTE]
+> Current version: `v0.2.0`. `NewNode` currently requires Etcd; this is not a fully standalone local cache library.
 
-- **本地内存缓存**：支持 LRU；内部实现还包含 LRU2（2Q）存储。
-- **分布式路由**：通过一致性哈希选择负责节点，节点变化时尽量减少键迁移。
-- **服务发现**：节点使用 Etcd 注册和发现，使用相同 `ServiceName` 的节点组成同一缓存集群。
-- **gRPC 通信**：跨节点执行 `Get`、`Set`、`Delete`。
-- **回源加载**：缓存未命中时调用业务提供的 `Getter`，并将结果写入本地缓存。
-- **请求合并**：同一节点上对同一个键的并发加载由 singleflight 合并。
-- **多缓存组**：一个节点可以创建多个相互隔离的 `Group`。
-- **只读值视图**：`Get` 返回 `ByteView`，避免缓存数据被调用方直接修改。
+[![Go](https://img.shields.io/badge/Go-1.24.4+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![Etcd](https://img.shields.io/badge/Etcd-v3-419EDA?style=flat-square&logo=etcd&logoColor=white)](https://etcd.io/)
+[![gRPC](https://img.shields.io/badge/gRPC-Protobuf-244c5a?style=flat-square)](https://grpc.io/)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Last Commit](https://img.shields.io/github/last-commit/Rson9/kamaCache?style=flat-square&logo=github)](https://github.com/Rson9/kamaCache/commits/main)
+[![Stars](https://img.shields.io/github/stars/Rson9/kamaCache?style=flat-square&logo=github)](https://github.com/Rson9/kamaCache/stargazers)
+[![Forks](https://img.shields.io/github/forks/Rson9/kamaCache?style=flat-square&logo=github)](https://github.com/Rson9/kamaCache/forks)
 
-## 工作方式
+**English** | [简体中文](README.zh_CN.md)
+
+## Overview
+
+kamaCache builds a distributed cache cluster from peer nodes registered in Etcd. `Get` first checks the local cache of the responsible node, falls back to the caller-provided `Getter` on a miss, and never keeps inconsistent remote copies.
+
+## Features
+
+- **Local in-memory cache**: supports LRU; the internal implementation also includes LRU2 (2Q).
+- **Distributed routing**: consistent hashing selects the responsible node and minimizes key migration when nodes change.
+- **Service discovery**: nodes register and discover each other through Etcd; nodes sharing a `ServiceName` form one cache cluster.
+- **gRPC communication**: cross-node `Get`, `Set` and `Delete`.
+- **Loader fallback**: calls the application-provided `Getter` on a cache miss and writes the result into local cache.
+- **Request coalescing**: concurrent loads of the same key on a node are merged with singleflight.
+- **Multiple cache groups**: one node can host multiple isolated `Group`s.
+- **Read-only value view**: `Get` returns a `ByteView` to prevent callers from mutating cached data.
+
+## Tech Stack
+
+- Go 1.24.4+
+- Etcd v3 (service discovery and node registration)
+- gRPC + Protobuf (inter-node communication)
+- Consistent hashing, LRU / LRU2, singleflight
+- Logrus
+
+## How It Works
 
 ```mermaid
 flowchart LR
-    A[业务代码] --> B[Group.Get]
-    B --> C{本地缓存命中?}
-    C -->|是| D[返回 ByteView]
-    C -->|否| E[一致性哈希选择节点]
-    E -->|当前节点负责| F[调用 Getter 回源]
-    E -->|远程节点负责| G[gRPC 请求远程节点]
-    G -->|远程未命中| H[远程节点调用 Getter]
-    F --> I[写入负责人节点缓存]
+    A[Application] --> B[Group.Get]
+    B --> C{Local cache hit?}
+    C -->|Yes| D[Return ByteView]
+    C -->|No| E[Pick node via consistent hash]
+    E -->|Local node| F[Call Getter]
+    E -->|Remote node| G[gRPC request to remote node]
+    G -->|Remote miss| H[Remote node calls Getter]
+    F --> I[Write responsible node cache]
     H --> I
     I --> D
 ```
 
-`Set` 和 `Delete` 会根据一致性哈希路由到负责该键的节点；调用返回成功时，负责人节点已经完成对应操作。缓存只保存在负责人节点，避免远程副本失效不一致；如果远程同步失败，方法会返回错误。
+`Set` and `Delete` are routed to the node responsible for the key. When the call succeeds, the responsible node has completed the operation. Cache data only lives on the responsible node to avoid inconsistent remote copies; if remote synchronization fails, the method returns an error.
 
-## 环境要求
+## Requirements
 
-- Go `1.24.4` 或更高版本（以 `go.mod` 为准）。
-- Etcd 服务，默认使用 `localhost:2379`。
+- Go `1.24.4` or later (see `go.mod`).
+- An Etcd service, defaulting to `localhost:2379`.
 
-启动本地 Etcd 的一种方式：
+One way to start local Etcd:
 
 ```bash
 etcd \
@@ -47,23 +71,23 @@ etcd \
   --advertise-client-urls http://127.0.0.1:2379
 ```
 
-也可以使用已有 Etcd 实例；`WithEtcdEndpoints` 会同时用于服务发现、节点注册和服务端 Etcd 客户端。
+An existing Etcd instance can also be used. `WithEtcdEndpoints` is used for service discovery, node registration and the server-side Etcd client.
 
-## 安装
+## Installation
 
 ```bash
 go get github.com/rson9/kamaCache@v0.2.0
 ```
 
-导入公共包：
+Import the public package:
 
 ```go
 import "github.com/rson9/kamaCache/kamacache"
 ```
 
-## 快速开始
+## Quick Start
 
-下面的示例启动一个节点，创建名为 `users` 的缓存组，并演示一次回源读取。运行前请先启动 Etcd。
+The example below starts a node, creates a cache group named `users` and demonstrates a loader-backed read. Start Etcd first.
 
 ```go
 package main
@@ -81,7 +105,7 @@ import (
 
 func main() {
 	node, err := kamacache.NewNode(
-		// 必须是当前节点监听的地址；多机部署时必须能被其它节点访问。
+		// Must be an address this node listens on; reachable by peers in multi-host deployments.
 		kamacache.WithSelfAddr("127.0.0.1:8000"),
 		kamacache.WithEtcdEndpoints([]string{"http://127.0.0.1:2379"}),
 		kamacache.WithServiceName("demo-cache"),
@@ -93,7 +117,7 @@ func main() {
 	users, err := node.NewGroup(
 		"users",
 		kamacache.GetterFunc(func(ctx context.Context, key string) ([]byte, error) {
-			// 在这里查询数据库或其它后端数据源。
+			// Query a database or other data source here.
 			return []byte(fmt.Sprintf("value-for-%s", key)), nil
 		}),
 		kamacache.WithMaxBytes(64<<20), // 64 MiB
@@ -103,7 +127,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Node.Run 会阻塞，通常放到 goroutine 中运行。
+	// Node.Run blocks; usually run it in a goroutine.
 	runErr := make(chan error, 1)
 	go func() { runErr <- node.Run() }()
 
@@ -127,27 +151,27 @@ func main() {
 }
 ```
 
-保存为 `main.go` 后运行：
+Save as `main.go` and run:
 
 ```bash
 go run .
 ```
 
-### 多节点部署
+### Multi-node Deployment
 
-在多个进程或多个实例中使用相同的 `ServiceName` 和 Etcd 集群地址，并为每个节点设置不同的 `SelfAddr`：
+Use the same `ServiceName` and Etcd cluster in multiple processes or instances, and give each node a distinct `SelfAddr`:
 
-| 节点 | `SelfAddr` | `ServiceName` |
+| Node | `SelfAddr` | `ServiceName` |
 | --- | --- | --- |
 | A | `10.0.0.11:8000` | `production-cache` |
 | B | `10.0.0.12:8000` | `production-cache` |
 | C | `10.0.0.13:8000` | `production-cache` |
 
-每个节点都需要注册同名的 `Group`。`SelfAddr` 同时用于 gRPC 监听和服务注册；不要在跨主机部署时使用 `localhost` 或 `127.0.0.1`。
+Every node must register the same `Group` names. `SelfAddr` is used for both gRPC listening and service registration; do not use `localhost` or `127.0.0.1` in cross-host deployments.
 
-## API 速览
+## Usage
 
-### 创建节点
+### Creating a Node
 
 ```go
 node, err := kamacache.NewNode(
@@ -157,17 +181,17 @@ node, err := kamacache.NewNode(
 )
 ```
 
-常用节点选项：
+Common node options:
 
-| 选项 | 作用 |
+| Option | Description |
 | --- | --- |
-| `WithSelfAddr` | 设置当前节点监听和注册的地址，必填。 |
-| `WithEtcdEndpoints` | 设置服务发现使用的 Etcd 地址，必填。 |
-| `WithServiceName` | 设置集群名称；名称相同的节点会互相发现。默认值为 `kamacache`。 |
-| `WithLogger` | 设置 Logrus 日志实例。 |
-| `WithEtcdLeaseTTL` | 设置节点租约时长的公共配置入口；当前注册实现仍使用固定的 10 秒租约。 |
+| `WithSelfAddr` | Listening and registration address of this node. Required. |
+| `WithEtcdEndpoints` | Etcd endpoints for service discovery. Required. |
+| `WithServiceName` | Cluster name; nodes with the same name discover each other. Defaults to `kamacache`. |
+| `WithLogger` | Custom Logrus logger. |
+| `WithEtcdLeaseTTL` | Public config entry for node lease TTL; the current registration implementation still uses a fixed 10-second lease. |
 
-### 创建缓存组
+### Creating a Cache Group
 
 ```go
 group, err := node.NewGroup(
@@ -178,27 +202,27 @@ group, err := node.NewGroup(
 )
 ```
 
-`WithMaxBytes` 对 LRU 缓存尤其重要；建议显式设置为正数。当前公共 API 支持的组配置包括：
+`WithMaxBytes` is especially important for LRU and should be set to a positive value. Supported public group options:
 
-- `WithMaxBytes(bytes)`：设置 LRU 最大容量（字节）。
-- `WithCacheType(kamacache.LRU)`：使用 LRU 策略。
-- `WithCacheType(kamacache.LRU2)`：选择内部 LRU2 实现；其更细粒度的桶容量配置尚未通过公共 API 暴露。
-- `WithOnEvicted(fn)`：设置淘汰回调；该回调的参数类型目前引用了 `internal/store`，外部 module 使用时存在 API 暴露限制。
+- `WithMaxBytes(bytes)`: maximum LRU capacity in bytes.
+- `WithCacheType(kamacache.LRU)`: use the LRU policy.
+- `WithCacheType(kamacache.LRU2)`: use the internal LRU2 implementation; fine-grained bucket capacity is not exposed publicly.
+- `WithOnEvicted(fn)`: eviction callback; its argument type currently references `internal/store`, which limits use from external modules.
 
-### 读取、写入和删除
+### Get, Set and Delete
 
 ```go
 ctx := context.Background()
 
 value, err := group.Get(ctx, "user:1")
 if err != nil {
-	// Getter 或远程节点返回的错误会传到这里。
+	// Errors from Getter or remote nodes are returned here.
 	return err
 }
 
-fmt.Println(value.String())       // 字符串值
-bytes := value.ByteSlice()        // 返回数据副本
-_ = value.Len()                   // 数据长度
+fmt.Println(value.String())       // string value
+bytes := value.ByteSlice()        // returns a copy
+_ = value.Len()                   // data length
 
 if err := group.Set("user:1", []byte("updated")); err != nil {
 	return err
@@ -208,47 +232,44 @@ if err := group.Delete("user:1"); err != nil {
 }
 ```
 
-注意：
+Notes:
 
-- `key` 不能为空，否则 `Get`、`Set`、`Delete` 会返回错误。
-- `Get` 返回的是 `ByteView`，需要修改数据时请使用 `ByteSlice` 获取副本。
-- 当前公共 `Group` API 没有暴露 TTL/过期时间配置。
-- `Shutdown` 应在节点退出时调用，以关闭 gRPC、Etcd 客户端和对等节点连接。
+- `key` must not be empty; otherwise `Get`, `Set` and `Delete` return an error.
+- `Get` returns a `ByteView`; use `ByteSlice` to get a mutable copy.
+- The public `Group` API does not expose TTL/expiration settings yet.
+- Call `Shutdown` when the node exits to close gRPC, the Etcd client and peer connections.
 
-## 项目结构
+## Project Structure
 
 ```text
-kamacache/                 公共 API：Node、Group、Getter、配置选项
-internal/cache/             ByteView 与缓存封装
-internal/store/             LRU、LRU2 及底层存储实现
-internal/group/             缓存组、回源与请求协调
-internal/peer/              一致性哈希、远程 Peer 与节点发现
-internal/server/            gRPC 服务端
-internal/proto/kama/v1/     Protobuf 定义
-example/                    多节点集成测试示例
+kamacache/                  Public API: Node, Group, Getter, options
+internal/cache/             ByteView and cache wrappers
+internal/store/             LRU, LRU2 and storage implementation
+internal/group/             Cache groups, loader fallback and coordination
+internal/peer/              Consistent hashing, peers and discovery
+internal/server/            gRPC server
+internal/proto/kama/v1/     Protobuf definitions
+example/                    Multi-node integration test example
 ```
 
-## 开发与测试
-
-运行本地缓存实现的测试：
+## Development
 
 ```bash
-go test ./internal/...
+make build        # build all Go packages
+make test-unit    # run internal unit tests
+make test         # run all tests (including embedded-Etcd integration tests)
+make race         # race detector
+make vet          # go vet
+make check        # format check + vet + all tests
 ```
 
-多节点集成测试会自动启动嵌入式 Etcd：
+## Limitations
 
-```bash
-go test ./example
-```
+- `NewNode` currently requires Etcd endpoints; there is no local-only `Node` mode yet.
+- Cross-node `Set`/`Delete` are synchronous calls confirmed by the responsible node, but the cache provides no cross-node strong-consistency transaction semantics.
+- The repository currently has no YAML/TOML configuration loading, Docker/Helm deployment, dashboard or authentication.
+- Some advanced cache parameters are not fully exposed through the public API; production deployments still need additional configuration and observability validation.
 
-## 当前边界
+## License
 
-- `NewNode` 当前要求提供 Etcd 地址，尚未提供不依赖服务发现的纯本地 `Node` 模式。
-- 节点间的 `Set`/`Delete` 当前是负责人节点确认后的同步调用，但缓存仍不提供跨节点强一致事务语义。
-- 当前仓库没有 YAML/TOML 配置加载、Docker/Helm 部署、Dashboard、鉴权等已实现的公共能力；这些内容不应视为当前版本特性。
-- 部分高级缓存参数仍未通过公共 API 完整暴露，生产部署前仍需补充配置和可观测性验证。
-
-## 许可证
-
-[MIT License](LICENSE)
+Licensed under the [MIT License](LICENSE).
